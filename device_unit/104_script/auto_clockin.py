@@ -1,4 +1,7 @@
+import os
 import sys
+import json
+import hashlib
 import requests
 import datetime
 
@@ -59,23 +62,176 @@ def check_hours_difference(startDate, endDate, hours=9):
         return False
 
 
-if __name__ == '__main__':
-    cookie = sys.argv[1]
-    # TODO: 實作過期自動重新登入
-    # account = sys.argv[2]
-    # password = sys.argv[3]
+# ---------------------------------------------------------------------------
+# 104 登入憑證（三層）
+#   1. ory_hydra_session (boidc.104.com.tw)  SSO 登入狀態，登入後固定 30 天，可重建下面兩層
+#   2. connect.sid       (pro.104.com.tw)    用來換發第 3 層
+#   3. hrm.connect.sid   (pro.104.com.tw)    psc2 API 實際驗證的 session（約 24 小時失效）
+#   PID / CID 是固定識別碼，第 2、3 層都要一起帶
+#
+# 腳本只需要 ory_hydra_session；其餘 cookie 會存在快取檔給下一輪使用，
+# 快取檔遺失或失效時會自動用 ory_hydra_session 重建。
+# ---------------------------------------------------------------------------
+PRO_HOST = 'pro.104.com.tw'
+OIDC_HOST = 'boidc.104.com.tw'
+PRO_URL = 'https://' + PRO_HOST
+CACHE_COOKIE_NAMES = ['PID', 'CID', 'connect.sid', 'hrm.connect.sid']
+USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+JSON_HEADERS = {
+    'accept': 'application/json',
+    'content-type': 'application/json;charset=UTF-8',
+    'referer': PRO_URL + '/psc2',
+    'x-requested-with': 'XMLHttpRequest'
+}
+HTML_HEADERS = {
+    'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+}
+REQUEST_TIMEOUT = 30
 
-    # setup API token for https://pro.104.com.tw/psc2/api
+
+def get_cache_path():
+    # 優先用環境變數 CLOCKIN_CACHE；Jenkins 內預設放在 jenkins home（build 容器有掛載，可跨 build 保留）
+    path = os.environ.get('CLOCKIN_CACHE')
+    if path:
+        return path
+    for key in ('JENKINS_HOME', 'HUDSON_HOME'):
+        if os.environ.get(key):
+            return os.path.join(os.environ[key], '104_clockin', 'cookies.json')
+    return os.path.join(os.path.expanduser('~'), '.104_clockin', 'cookies.json')
+
+
+def fingerprint(hydraSession):
+    # 用來判斷快取是不是同一次登入產生的，不保存 ory_hydra_session 本身
+    return hashlib.sha256(hydraSession.encode('utf-8')).hexdigest()[:16]
+
+
+def load_cache(session, cachePath, hydraSession):
+    try:
+        with open(cachePath, 'r') as f:
+            cache = json.load(f)
+    except (IOError, OSError, ValueError):
+        print("[AUTH] no usable cache file: " + cachePath)
+        return False
+    if cache.get('fingerprint') != fingerprint(hydraSession):
+        print("[AUTH] cache belongs to another ory_hydra_session, ignore it")
+        return False
+    for name, value in cache.get('cookies', {}).items():
+        if name in CACHE_COOKIE_NAMES and value:
+            session.cookies.set(name, value, domain=PRO_HOST, path='/')
+    print("[AUTH] cache loaded: " + cachePath)
+    return True
+
+
+def save_cache(session, cachePath, hydraSession):
+    cookies = {}
+    for name in CACHE_COOKIE_NAMES:
+        value = session.cookies.get(name, domain=PRO_HOST, path='/')
+        if value:
+            cookies[name] = value
+    data = {
+        'fingerprint': fingerprint(hydraSession),
+        'updatedAt': get_current_datetime().isoformat(),
+        'cookies': cookies
+    }
+    cacheDir = os.path.dirname(cachePath)
+    if cacheDir and not os.path.isdir(cacheDir):
+        os.makedirs(cacheDir)
+    tmpPath = cachePath + '.tmp'
+    with open(tmpPath, 'w') as f:
+        json.dump(data, f)
+    os.chmod(tmpPath, 0o600)
+    os.replace(tmpPath, cachePath)
+    print("[AUTH] cache saved: " + cachePath)
+
+
+def get_day_info(session, timestamp):
+    resp = session.get(PRO_URL + '/psc2/api/home/newCalendar/day/info/{timestamp}'.format(
+        timestamp=str(timestamp)
+    ), headers=JSON_HEADERS, timeout=REQUEST_TIMEOUT)
+    try:
+        return resp.json()
+    except ValueError:
+        raise RuntimeError("Day Info Not JSON (HTTP {code})".format(code=resp.status_code))
+
+
+def renew_hrm_session(session):
+    # 第 3 層換發：用 PID + CID + connect.sid 換一顆新的 hrm.connect.sid
+    if not session.cookies.get('connect.sid', domain=PRO_HOST, path='/'):
+        return False
+    try:
+        session.cookies.clear(PRO_HOST, '/', 'hrm.connect.sid')
+    except KeyError:
+        pass
+    resp = session.get(PRO_URL + '/hrm2/api/auth/signinFromC', params={
+        'cid': '-', 'pid': '-', 'widget': 'psc'
+    }, headers=dict(JSON_HEADERS, referer=PRO_URL + '/psc2/signin'), timeout=REQUEST_TIMEOUT)
+    renewed = bool(session.cookies.get('hrm.connect.sid', domain=PRO_HOST, path='/'))
+    print("[AUTH] signinFromC -> HTTP {code}, hrm.connect.sid renewed: {renewed}".format(
+        code=resp.status_code, renewed=renewed
+    ))
+    return renewed
+
+
+def sso_login(session, hydraSession):
+    # 第 2 層重建：只帶 ory_hydra_session 走一次 OIDC 轉址，拿回 PID / CID / connect.sid
+    session.cookies.clear()
+    session.cookies.set('ory_hydra_session', hydraSession, domain=OIDC_HOST, path='/')
+    resp = session.get(PRO_URL + '/oidc/login', params={
+        'redirectURL': '/psc2'
+    }, headers=HTML_HEADERS, timeout=REQUEST_TIMEOUT)
+    finalUrl = resp.url.split('?')[0]
+    print("[AUTH] SSO redirect x{count} -> {url}".format(count=len(resp.history), url=finalUrl))
+    if not finalUrl.startswith(PRO_URL + '/'):
+        # 被導到登入頁，代表 ory_hydra_session 已過期或無效
+        raise RuntimeError("SSO Login Fail: ory_hydra_session expired or invalid, please login again and update it")
+    if not session.cookies.get('connect.sid', domain=PRO_HOST, path='/'):
+        raise RuntimeError("SSO Login Fail: connect.sid not issued")
+
+
+def fetch_day_info_with_auth(session, timestamp, hydraSession, cachePath):
+    # 依序嘗試：快取 -> 換發 hrm.connect.sid -> 用 ory_hydra_session 整個重建
+    if load_cache(session, cachePath, hydraSession):
+        respDayInfo = get_day_info(session, timestamp)
+        if respDayInfo.get('code') == 200:
+            print("[AUTH] cached session is valid")
+            return respDayInfo
+        print("[AUTH] cached session rejected: " + str(respDayInfo.get('message')))
+
+        if renew_hrm_session(session):
+            respDayInfo = get_day_info(session, timestamp)
+            if respDayInfo.get('code') == 200:
+                save_cache(session, cachePath, hydraSession)
+                return respDayInfo
+            print("[AUTH] renewed session rejected: " + str(respDayInfo.get('message')))
+
+    sso_login(session, hydraSession)
+    if not renew_hrm_session(session):
+        raise RuntimeError("SSO Login Fail: hrm.connect.sid not issued")
+    respDayInfo = get_day_info(session, timestamp)
+    if respDayInfo.get('code') != 200:
+        raise RuntimeError("Unauthorized After SSO Login: " + str(respDayInfo))
+    save_cache(session, cachePath, hydraSession)
+    return respDayInfo
+
+
+if __name__ == '__main__':
+    # 參數為 ory_hydra_session 的值（網域 boidc.104.com.tw，登入後 30 天有效）
+    # 取得方式：登入 https://pro.104.com.tw/psc2 後，DevTools > Network 勾選 Preserve log，
+    # 開啟 https://boidc.104.com.tw/ ，在第一筆 boidc 請求的 Request Cookies 找 ory_hydra_session
+    hydraSession = sys.argv[1].strip()
+    if hydraSession.startswith('ory_hydra_session='):
+        hydraSession = hydraSession[len('ory_hydra_session='):]
+    hydraSession = hydraSession.strip().rstrip(';')
+    if not hydraSession or '=' in hydraSession.rstrip('=') or ' ' in hydraSession:
+        raise RuntimeError("Argument Error: expect the value of ory_hydra_session only")
+    cachePath = get_cache_path()
+
+    # setup session for https://pro.104.com.tw/psc2/api
     print("Setup session....")
     session = requests.Session()
     session.headers.clear()
     session.headers.update({
-        'authority': 'pro.104.com.tw',
-        'accept': 'application/json',
-        'content-type': 'application/json;charset=UTF-8',
-        'referer': 'https://pro.104.com.tw/psc2',
-        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'cookie': cookie
+        'user-agent': USER_AGENT
     })
 
     # response sample:
@@ -117,9 +273,7 @@ if __name__ == '__main__':
     # get today info
     print("Get Today Info....")
     todayTimestamp = get_start_of_day_unix_timestamp() * 1000
-    respDayInfo = session.get('https://pro.104.com.tw/psc2/api/home/newCalendar/day/info/{timestamp}'.format(
-        timestamp=str(todayTimestamp)
-    )).json()
+    respDayInfo = fetch_day_info_with_auth(session, todayTimestamp, hydraSession, cachePath)
     print('[DEBUG] show respDayInfo')
     print(respDayInfo)
 
@@ -187,7 +341,7 @@ if __name__ == '__main__':
     # do clockIn
     if doClockIn:
         print("Do ClockIn....")
-        respClockIn = session.post('https://pro.104.com.tw/psc2/api/f0400/newClockin').json()
+        respClockIn = session.post(PRO_URL + '/psc2/api/f0400/newClockin', headers=JSON_HEADERS, timeout=REQUEST_TIMEOUT).json()
         print('[DEBUG] show respClockIn')
         print(respClockIn)
         
