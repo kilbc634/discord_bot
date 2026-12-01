@@ -221,9 +221,11 @@ if __name__ == '__main__':
     hydraSession = sys.argv[1].strip()
     if hydraSession.startswith('ory_hydra_session='):
         hydraSession = hydraSession[len('ory_hydra_session='):]
-    hydraSession = hydraSession.strip().rstrip(';')
-    if not hydraSession or '=' in hydraSession.rstrip('=') or ' ' in hydraSession:
+    # 值是 base64，結尾的 "=" 只是補位；從 DevTools 複製時常會被去掉，這裡依長度自動補回
+    hydraSession = hydraSession.strip().rstrip(';').rstrip('=')
+    if not hydraSession or '=' in hydraSession or ' ' in hydraSession or len(hydraSession) % 4 == 1:
         raise RuntimeError("Argument Error: expect the value of ory_hydra_session only")
+    hydraSession += '=' * (-len(hydraSession) % 4)
     cachePath = get_cache_path()
 
     # setup session for https://pro.104.com.tw/psc2/api
