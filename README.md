@@ -43,8 +43,6 @@
 		-e LINE_TOKEN=${LINE_TOKEN} \
 		-p 21090:21090 \
 		-p 21190:21190 \
-		-p 443:443 \
-		-p 80:80 \
 		tuyn76801/discord_bot
 
 # How to setup environment for setting.py: #
