@@ -1,6 +1,7 @@
 # -*- coding: UTF-8 -*-
 import discord
 from lib import discord_bot_lib
+from lib import cert_monitor
 import os
 import threading
 import asyncio
@@ -188,6 +189,8 @@ if __name__=='__main__':
     thread1.start()
     thread2 = threading.Thread(target=linebotapp.run, daemon=True)
     thread2.start()
+    thread3 = threading.Thread(target=cert_monitor.monitor_thread, daemon=True)
+    thread3.start()
 
     loop = asyncio.get_event_loop()
     loop.create_task(start())
